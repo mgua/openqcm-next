@@ -2,8 +2,8 @@ import multiprocessing
 from openQCM.core.ringBuffer import RingBuffer
 from openQCM.core.constants import Constants
 from openQCM.core import resonance
-from openQCM.common.fileStorage import FileStorage
 from openQCM.common import sweepDump as SweepDump
+from openQCM.common import runtimeFiles
 from openQCM.common.pidQuery import read_pid
 from openQCM.common.tecReset import reset_sequence
 from openQCM.common.tecStatus import decode_error_register, report_error_changes
@@ -15,13 +15,7 @@ from serial.tools import list_ports
 import numpy as np
 from numpy import loadtxt
 from openQCM.core.averaging import robust_mean
-from openQCM.util.ReadLine import ReadLine as rl
-from time import time as tm
-from progressbar import Bar, Percentage, ProgressBar, RotatingMarker,Timer
 from time import sleep
-
-# VER 0.1.6 raw data view in single mode 
-from openQCM.common.architecture import Architecture, OSType
 
 TAG = ""#"[Serial]"
 
@@ -51,19 +45,12 @@ class SerialProcess(multiprocessing.Process):
         # initializations
         self.polyfitted_all = None
         self.coeffs_all = None
-        self.polyfitted_all_phase = None
-        self.coeffs_all_phase = None
         
         # loads Calibration (baseline correction) from file
         (self.freq_all,self.mag_all,self.phase_all) = self.load_calibration_file()
         
         # Baseline correction: input signal Amplitude (sweep all frequencies)
         (self.polyfitted_all,self.coeffs_all)=self.baseline_correction(self.freq_all,self.mag_all,Constants.BASELINE_POLY_ORDER)
-        self.mag_beseline_corrected_all= self.mag_all-self.polyfitted_all
-        
-        # Baseline correction: input signal Phase (sweep all frequencies)
-        (self.polyfitted_all_phase,self.coeffs_all_phase)=self.baseline_correction(self.freq_all,self.phase_all,Constants.BASELINE_POLY_ORDER)
-        self.phase_beseline_corrected_all= self.phase_all-self.polyfitted_all_phase 
         return self.coeffs_all
     
     
@@ -75,21 +62,6 @@ class SerialProcess(multiprocessing.Process):
     def elaborate(self, k, coeffs_all, readFREQ, samples, 
                   Xm, Xp, temperature, SG_window_size, Spline_points, Spline_factor, timestamp):
         
-        ###################
-        def waveletSmooth(x, wavelet="db4", level=1, title=None):
-            import pywt
-            from statsmodels.robust import mad
-            # calculate the wavelet coefficients
-            coeff = pywt.wavedec( x, wavelet, mode="per")
-            # calculate a threshold
-            sigma = mad(coeff[-level])
-            # changing this threshold also changes the behavior
-            uthresh = sigma * np.sqrt( 2*np.log(len(x)))
-            coeff[1:] = (pywt.threshold(i, value=uthresh, mode="soft") for i in coeff[1:])
-            # reconstruct the signal using the thresholded coefficients
-            y = pywt.waverec( coeff, wavelet, mode="per")
-            return y
-        ###################
         # Number of spline points
         points = Spline_points
         # sweep counter
@@ -102,7 +74,6 @@ class SerialProcess(multiprocessing.Process):
         # support vectors
         self._Xm = Xm
         self._Xp = Xp
-        self._filtered_mag = np.zeros(samples)
         # save current data 
         mag   = self._Xm
         phase = self._Xp ############################
@@ -119,11 +90,6 @@ class SerialProcess(multiprocessing.Process):
         # FILTERING - Savitzky-Golay
         filtered_mag = resonance.savitzky_golay(mag_beseline_corrected, window_size = SG_window_size, order = Constants.SG_order)
 
-        # peak, index e frequency of max detection baseline corrected (filtering optional)
-        #self._vector_max_baseline_corrected.append(max(mag_beseline_corrected))   #Z axis (max)
-        #self._index_max_baseline_corrected.append(np.argmax(mag_beseline_corrected, axis=0)) # X axis (max position)
-        #h=self._index_max_baseline_corrected.append(np.argmax(mag_beseline_corrected, axis=0))
-        #self._freq_max_baseline_corrected.append(readFREQ[int(h)])
 
         # FITTING/INTERPOLATING - SPLINE
         freq_range, mag_result_fit = resonance.spline_fit(self._readFREQ, filtered_mag, Spline_factor, points)
@@ -146,27 +112,11 @@ class SerialProcess(multiprocessing.Process):
             print(TAG, 'WARNING: Right value not found')
             self._err2 = 1
 
-        # BANDWIDTH 70.7% of MAX
-        #self._bw3.append(bandwidth_fit)
-        # Q FACTOR/DISSIPATION
-        #self._q_factor.append (1/Qfac_fit)
-        # Index of MAX fitted signals ()
-        #self._index_max_fit[k]= int(index_peak_fit)
-        # Frequency of MAX fitted signals ()
-        #self._freq_max_fit.append(freq_range[int(index_peak_fit)])
-        #self._temperature.append(temperature)
-        #######################################################
 
         # VER 0.1.3
         # change the dissipation calculation as the inverse of the bandwidth defined above in parameter finder 
-# =============================================================================
-#         self._frequency_buffer.append(freq_range[int(index_peak_fit)])
-# =============================================================================
         # VER 0.1.3
         self._frequency_buffer.append(frequency_resonance)
-# =============================================================================
-#         self._dissipation_buffer.append(1/Qfac_fit)
-# =============================================================================
         # VER 0.1.4
         self._dissipation_buffer.append( (Qfac_fit/1000000) )
         
@@ -203,22 +153,16 @@ class SerialProcess(multiprocessing.Process):
             # current value as average 
             self.freq_res_current = int(freq_range_mean)
         
-        #else:
-           #freq_range_mean = freq_range[int(index_peak_fit)]
-           #temperature_mean = temperature
-           #diss_mean = 1/Qfac_fit
-           #freq_range_mean = freq_range[int(index_peak_fit)]
-           #diss_mean = 1/Qfac_fit
-           #temperature_mean = temperature
-        # vector of MAX fitted signals ()
-        #self._vector_max_fit.append(max_peak_fit)
         
         #######################################################
         ##############
-        import datetime
-        epoch= datetime.datetime(1970, 1, 1, 0, 0) #offset-naive datetime
+        # true Unix epoch in microseconds: time(), not "naive local now() -
+        # naive 1970-01-01", which is local wall-clock seconds posing as an
+        # epoch (see Multiscan.elaborate_multi). Only differences of these
+        # stamps are used in single mode, so nothing displayed moves; the
+        # clock is the same as multiscan's so the two can never be mixed wrong.
         ts_mult=1e6
-        w = (int((datetime.datetime.now() - epoch).total_seconds()*ts_mult)) #datetime.datetime.utcnow()
+        w = int(time() * ts_mult)
         ##############
         ## ADDS new serial data to internal queue
         self._parser1.add1(filtered_mag) ##############
@@ -235,11 +179,8 @@ class SerialProcess(multiprocessing.Process):
         self._parser1.add_A_multi([_freq_list, _amp_list])
         self._parser2.add_P_multi([_freq_list, _phase_list])
         # Adds new calculated data (resonance frequency and dissipation) to internal queues
-        #self._parser3.add3([time()-timestamp,freq_range[int(index_peak_fit)]])
         self._parser3.add3([w,freq_range_mean]) #time()-timestamp - time in seconds
-        #self._parser4.add4([time()-timestamp,1/Qfac_fit])
         self._parser4.add4([w,diss_mean]) #time()-timestamp - time in seconds
-        #self._parser5.add5([time()-timestamp,temperature])
         self._parser5.add5([w,temperature_mean]) #time()-timestamp - time in seconds
         
         # VER 0.1.6 TODO
@@ -274,13 +215,6 @@ class SerialProcess(multiprocessing.Process):
          tempFileWriter.writerow(self._vector_max_fit)
         tempFile.close()
         '''
-        # STORING DATA (CSV/TXT) in 'data' folder: frequency, amplitude
-        #np.savetxt(r"logged_data\sweep_%d_mag_raw.txt"%(k,), np.column_stack([readFREQ,mag]))
-        #np.savetxt(r"logged_data\data\sweep_%d_mag_baseline_corrected.txt"%(k,), np.column_stack([readFREQ,mag_beseline_corrected]))
-        #np.savetxt(r"data\sweep_%d_mag_baseline_corrected.csv"%(k,), np.column_stack([readFREQ,globals()["Af_baseline_" + str(k)]]), delimiter=',')
-        #np.savetxt(r"logged_data\data\sweep_%d_mag_filtered.txt"%(k,), np.column_stack([readFREQ,filtered_mag]))
-        #np.savetxt(r"logged_data\data\sweep_%d_mag_fitted.txt"%(k,), np.column_stack([freq_range,mag_result_fit]))
-        ##############
         
 
     ###########################################################################
@@ -307,22 +241,11 @@ class SerialProcess(multiprocessing.Process):
         
         self._serial = serial.Serial()
         
-        self._dummy = True
-        
         self.temperature_set_old = 0
         self.cycling_time_set_old = 0
         self.P_share_set_old = 0
         self.I_share_set_old = 0
         self.D_share_set_old = 0
-        
-        # self.Temperature_Pid_default = [0, 0, 0, 0, 0]
-        self.Temperature_Pid_default = [self.temperature_set_old, 
-                                        self.cycling_time_set_old, 
-                                        self.P_share_set_old, 
-                                        self.I_share_set_old, 
-                                        self.D_share_set_old]
-        # self.temperature_set_old = loadtxt(Constants.manual_frequencies_path)
-        self.Temperature_Pid_default = loadtxt(Constants.manual_frequencies_path)
         
         #DEV 
         # control temperature switch default value 
@@ -370,7 +293,6 @@ class SerialProcess(multiprocessing.Process):
         self._serial.writetimeout = writeTimeout
         
         
-        #self._overtone = float(speed)
         # Loads frequencies from file
         peaks_mag = self.load_frequencies_file()
         
@@ -394,41 +316,6 @@ class SerialProcess(multiprocessing.Process):
         
         return self._is_port_available(self._serial.port)
     
-    ###########################################################################
-    def write (self, port, message):
-        # self._exit.set()
-        self.open(port)
-        message_string = str(message)
-        # self.stop()
-        
-        if self._is_port_available(port):
-            print ("PORT COM SELECTED = ")
-            print (port)
-            print ("port available")
-            # Gets the state of the serial port
-            if not self._serial.isOpen(): 
-                print ("port is not open")
-                self._serial.open() 
-                # OPENS the serial port
-                try:
-                    self._serial.write(message_string.encode())
-                except: 
-                    print("NOT WRITE")
-            else: 
-                print ("port IS OPEN")
-                # self._serial.open(port) 
-                # OPENS the serial port
-                try:
-                    self._serial.write(message_string.encode())
-                    # CLOSES serial port
-                    self._serial.close()
-                except: 
-                    print("PORT IS OPEN BUT I CANNOT WRITE")
-                print("if not self._serial.isOpen(): IS FALSE")
-        else: 
-            print ("PORT IS NOT AVAILABLE")
-            
-    ###########################################################################
     
     
     ###########################################################################
@@ -441,31 +328,15 @@ class SerialProcess(multiprocessing.Process):
         If incoming data can't be converted to float,the data will be discarded.
         """  
         # initializations
-        #self._vector_max_baseline_corrected = []
-        #self._index_max_baseline_corrected = []
-        #self._freq_max_baseline_corrected = []
-        #self._vector_max_fit = []
-        #self._index_max_fit = []
-        #self._bw3 = []
-        #self._q_factor = []
-        #self._freq_max_fit = []
-        #self._temperature = []
-        self._flag_error = 0
         self._flag_error_usb = 0
         self._err1 = 0
         self._err2 = 0
         
-        # init readline object 
-        # line = rl(self._serial)
     
         # CALLS baseline_coeffs method
         coeffs_all = self.baseline_coeffs()
         
         
-        # TODO 
-        # init temperature and pid values WRONG 
-        # self.Temperature_Pid_default = loadtxt(Constants.manual_frequencies_path)
-        # _______________________________________________________________________
         
         # Checks if the serial port is currently connected
         if self._is_port_available(self._serial.port):
@@ -476,11 +347,6 @@ class SerialProcess(multiprocessing.Process):
             
             # VER 0.1.4 call the get frequencies here in the loop
             
-# =============================================================================
-#             # Calls get_frequencies method:
-#             # ACQUIRES overtone, sets start and stop frequencies, the step and range frequency according to the number of samples
-#             (overone_name,overtone_value,fStep,readFREQ,SG_window_size,Spline_points,Spline_factor) = self.get_frequencies(samples)
-# =============================================================================
             
             # Get the state of the serial port
             if not self._serial.isOpen(): 
@@ -498,20 +364,14 @@ class SerialProcess(multiprocessing.Process):
                 self._dissipation_buffer = RingBuffer(self._environment)
                 self._temperature_buffer = RingBuffer(self._environment)
                 
-                # Initializes the progress bar  
-                # bar = ProgressBar(widgets=[TAG,' ', Bar(marker='>'),' ',Percentage(),' ', Timer()], maxval=self._environment).start() #
                 
                 # START FREQUENCY SWEEP LOOP 
                 # -------------------------------------------------------------
-                # print(self._dummy)
                 
                 while not self._exit.is_set():
                     
                     # VER 0.1.4
                     self._just_another_counter =  self._just_another_counter + 1
-# =============================================================================
-#                     print (self._just_another_counter )
-# =============================================================================
                     
                     # VER 0.1.4
                     # get resonance frequencies in acquisition loop. 
@@ -531,7 +391,6 @@ class SerialProcess(multiprocessing.Process):
                     # data reset for new sweep 
                     data_mag = np.linspace(0,0,samples)   
                     data_ph  = np.linspace(0,0,samples)
-                    # self._boolean_buffer_length = 0
                     
                     # VER 0.1.6 raw data view 
                     # init frequency sweep raw array 
@@ -559,9 +418,6 @@ class SerialProcess(multiprocessing.Process):
                         
                         if (self.freq_res_current is not None):
                             pass
-# =============================================================================
-#                             print (self.freq_res_current)
-# =============================================================================
                             
                         cmd = str(self._startFreq) + ';' + str(self._stopFreq) + ';' + str(int(fStep)) + '\n'
                         self._serial.write(cmd.encode())
@@ -588,16 +444,24 @@ class SerialProcess(multiprocessing.Process):
                             # READ SWEEP DATA AT SERIAL PORT
                             # -------------------------------------------------
                             while 1:
-                                 # append string read at serial port to buffer 
+                                 # append string read at serial port to buffer
                                  self.byte_at_port = self._serial.inWaiting()
-                                 buffer += self._serial.read(self.byte_at_port).decode(Constants.app_encoding)
-                                 
+                                 # Nothing waiting: yield for a millisecond. read(0)
+                                 # returns at once, so without this the loop turned
+                                 # ~350 000 times per sweep at 100 % of a core.
+                                 if self.byte_at_port == 0:
+                                     sleep(0.001)
+                                 chunk = self._serial.read(self.byte_at_port).decode(Constants.app_encoding)
+                                 buffer += chunk
+
                                  # DEBUG_0.1.1a
                                  # check the time elapsed in serial read loop
                                  _time_elapsed = time() - timeStart
-                                 
-                                 # check for EOM character 
-                                 if 's' in buffer:   
+
+                                 # check for EOM character: only the end-of-sweep
+                                 # line carries an 's', so the chunk just read is
+                                 # where it appears -- no need to rescan the buffer
+                                 if 's' in chunk:
                                      # VER 0.1.4
                                      # add a little delay at the end of the sweep 
                                      sleep(Constants.SLEEP_EOM_SINGLE)
@@ -622,14 +486,7 @@ class SerialProcess(multiprocessing.Process):
                             # STOP SWEEP 
                             # -----------------------------------------
                             
-                            # VER 0.1.4
-                            _time_elapsed_sweep = time() - timeStart
-# =============================================================================
-#                             print ("SAMPLING TIME = ", _time_elapsed_sweep)
-# =============================================================================
-                            
                             if ( self._flag_error_usb == 0 ):
-                                #print(buffer)
                                 data_raw = buffer.split('\n')
                                 length = len(data_raw)
                                 
@@ -687,7 +544,6 @@ class SerialProcess(multiprocessing.Process):
                                     # VER 0.1.5 
                                     # read MTD415T Error Register 
                                     self._error_register_bit = int((strs[length -1][2]))
-                                    # print ("DEBUG: error register string = ", self._error_register_bit )
                                     
                                     # decode the register and report the CHANGES to the GUI
                                     # (System Log): one line when an error appears, one when it
@@ -725,7 +581,6 @@ class SerialProcess(multiprocessing.Process):
                             self._serial.reset_output_buffer()
                             # VER 0.1.5 send read TEC current command 
                             in_message = 'A' + '\n'
-                            # sleep(0.2)
                             self._serial.write(in_message.encode())
                             sleep(0.1)
                             byte_at_port = self._serial.inWaiting()
@@ -734,10 +589,6 @@ class SerialProcess(multiprocessing.Process):
                             out_message = self._serial.read(byte_at_port).decode(Constants.app_encoding)
                             out_message = out_message.rstrip('\n')
                             
-                            # VER 0.1.6 TODO delete the outptu TEC current mesage 
-# =============================================================================
-#                             print ("TEC current = ", out_message) 
-# =============================================================================
                             
                             # VER 0.1.6 store the value of TEC urrent 
                             self._current_tec = float(out_message)
@@ -775,7 +626,6 @@ class SerialProcess(multiprocessing.Process):
                             self._Temperature_PID_control()
                         except:
                             print(TAG, "Info: exception set temperature control failed", end='\n')
-                            # Log.i(TAG, "EXCEPTION: exception at serial port read process")
                             self._flag_error_usb = 1
                     
                     # DATA PROCESSING 
@@ -783,48 +633,23 @@ class SerialProcess(multiprocessing.Process):
                     # TODO if an exception is encountered before do not elaborate
                     if self._flag_error_usb == 0:
                         
-                        # VER 0.2 BETA
-# =============================================================================
-#                         print ("DEBUG ELABORATE ")
-#                         print ("-------------------------------------")
-#         
-#                         print (self.freq_res_current)
-#                         print (self._overtone_int )
-#         
-#                         print ("-------------------------------------")
-# =============================================================================
        
                         # VER 0.1.4
                         # set current value of resonance frequency in file
                         if (self.freq_res_current is not None):
-# =============================================================================
-#                             print ("DEBUG print the current values of overtone and frequency ", 
-#                                    self._overtone_int , self.freq_res_current)
-# =============================================================================
                             self.set_frequencies_RT(self._overtone_int , self.freq_res_current)
                         
                         try:
                             self.elaborate(k, coeffs_all, readFREQ, samples,data_mag, data_ph, data_temp, SG_window_size, Spline_points, Spline_factor, timestamp)
                         
                         except ValueError:
-                            self._flag_error = 1
-                            #if k > self._environment:
-                            #   print(TAG, "WARNING (ValueError): miscalculation")
-                            # self._flag_error_usb = 1
                             print(TAG, "Info: exception value error elaborate data", end=('\n'))
                             Log.i(TAG, "Info: exception value error elaborate data")
                         except:
-                            self._flag_error = 1
-                            #if k > self._environment:
-                            #   print(TAG, "WARNING (ValueError): miscalculation")
                             if (k > Constants.environment):
                                 print(TAG, "Info: exception general error elaborate data", end=('\n'))
                                 Log.i(TAG, "Info: exception general error elaborate data")
                     
-                    # TODO check the error parser 
-# =============================================================================
-#                     self._parser6.add6([self._err1, self._err2, k, self._flag_error_usb, None])
-# =============================================================================
                     
                     # VER 0.1.4
                     # add a new element to the error / status parser for the TEC STATUS variable 
@@ -838,11 +663,6 @@ class SerialProcess(multiprocessing.Process):
                     # Increases sweep counter 
                     k += 1
                 
-# =============================================================================
-#                 if k == self._environment:
-#                    print("DEBUG BAR FINISHED")
-#                    bar.finish()
-# =============================================================================
                 
                 # END ACQUISITION LOOP
                 # -------------------------------------------------------------
@@ -851,22 +671,9 @@ class SerialProcess(multiprocessing.Process):
                 self._serial.close()
           
     
-    def get_Temperature_set_Serial(self, value_T_set):
-        return value_T_set
-    
-    def _TempCtrl(self):
-        param = loadtxt(Constants.manual_frequencies_path)
-        temperature_set = param[0]
-        temperature_msg = 'T' + str(int(temperature_set)) + '\n'
-        self._serial.write(temperature_msg.encode())
-    
     def _Temperature_PID_control(self): 
         param = loadtxt(Constants.manual_frequencies_path)
         
-# =============================================================================
-#         # VER 0.1.5 DEBUG RESET PROCEDURE 
-#         print ("VER 0.1.5 DEBUG RESET PROCEDURE print file parameter", param )
-# =============================================================================
         
         temperature_set = param[0]
         cycling_time_set = param[1]
@@ -928,7 +735,6 @@ class SerialProcess(multiprocessing.Process):
         #DEV    
         # check if temperature control is enabled 
         if (_ctrl_bool != self.ctrl_bool_pre):  # value changed 
-            # print("DEBUG: temperature control switch I/O ", _ctrl_bool)
             # init message 
             cmd = 'X' + str(int(_ctrl_bool)) + '\n'
             # wait for a while before complete the communication
@@ -997,21 +803,7 @@ class SerialProcess(multiprocessing.Process):
             ports_avaiable = list(list_ports.comports())
             
             for port in ports_avaiable:
-# =============================================================================
-#                 print ("type of port:", type(port))
-#                 # print ("len of port: ", len(port))
-#                 print ("port: ", port)
-#                 print ("port 0 port : ", port[0])
-#                 print ("port 1 desc: ", port[1])
-#                 print ("port 2 hwid info:", port[2])
-# =============================================================================
-                # print ("port 3 hwid:", port[3])
                 
-# =============================================================================
-#                 if port[2].startswith("USB "):
-#                     found = True
-#                     port_connected.append(port[0])
-# =============================================================================
                 
                 # VER 0.1.5 change the iedntification of the COM port connected to Teensy 4.0 
                 # using USB VID:PID=16C0:0483  VID 0 VENDOR_ID and PID = PRODUCT_ID of USB devices to identify hardware
@@ -1019,9 +811,6 @@ class SerialProcess(multiprocessing.Process):
                 if port[2].startswith("USB VID:PID=16C0:0483"):
                     found = True
                     port_connected.append(port[0])
-                #else:
-                #    Gets a list of the available serial ports.
-                #    found_ports.append(port[0])
             if found:
                found_ports = port_connected 
             return found_ports
@@ -1067,10 +856,7 @@ class SerialProcess(multiprocessing.Process):
         peaks_mag = self.load_frequencies_file()
         
         # VER 0.1.4 get alternative frequency file
-        peaks_mag_current = self.load_frequencies_file_RT()
-# =============================================================================
-#         print (peaks_mag_current)
-# =============================================================================
+        self.load_frequencies_file_RT()
         
         #################################################
         # TODO CHECK QCM FUNDAMENTAL FREQ 5 MHz or 10 MHz
@@ -1094,15 +880,9 @@ class SerialProcess(multiprocessing.Process):
             switch = Overtone_Switcher_5MHz(peak_frequencies = peaks_mag)
             # 0=fundamental, 1=3th overtone and so on
             (overtone_name,overtone_value, self._startFreq, self._stopFreq, SG_window_size,spline_factor) = switch.overtone5MHz_to_freq_range(self._overtone_int)
-# =============================================================================
-#             print(TAG,"openQCM Device setup: @5MHz")
-# =============================================================================
         elif (peaks_mag[0] >9e+06 and peaks_mag[0]<11e+06):
             switch = Overtone_Switcher_10MHz(peak_frequencies = peaks_mag)
             (overtone_name, overtone_value, self._startFreq, self._stopFreq, SG_window_size,spline_factor) = switch.overtone10MHz_to_freq_range(self._overtone_int)
-# =============================================================================
-#             print(TAG,"openQCM Device setup: @10MHz")
-# =============================================================================
         
         # Sets the frequency step 
         fStep = (self._stopFreq-self._startFreq)/(samples-1)
@@ -1123,10 +903,6 @@ class SerialProcess(multiprocessing.Process):
         # VER 0.1.4 get alternative frequency file
         peaks_mag_current = self.load_frequencies_file_RT()
         
-# =============================================================================
-#         print ("DEBUG GET FREQUENCIES RT ")
-#         print ("Frequency peaks = ", peaks_mag_current)
-# =============================================================================
         
         # Checks QCM 5Mhz or 10MHz
         # Set current start and stop sweep frequencies
@@ -1172,10 +948,6 @@ class SerialProcess(multiprocessing.Process):
         peaks_mag_current = self.load_frequencies_file_RT()
         samples = Constants.argument_default_samples 
         
-# =============================================================================
-#         print ("DEBUG GET FREQUENCIES RT ")
-#         print ("Frequency peaks = ", peaks_mag_current)
-# =============================================================================
         
         # Checks QCM 5Mhz or 10MHz
         # Set current start and stop sweep frequencies
@@ -1204,9 +976,6 @@ class SerialProcess(multiprocessing.Process):
         # Sets the frequency step 
         fStep = (self._stopFreq-self._startFreq)/(samples-1)
         
-        # Sets spline points for fitting
-        spline_points = int((self._stopFreq-self._startFreq))+1
-        
         # Sets the frequency range for the corresponding overtone
         freq_range_RT = np.arange(samples) * (fStep) + self._startFreq 
         
@@ -1228,14 +997,9 @@ class SerialProcess(multiprocessing.Process):
         np.savetxt(path_RT, np.column_stack([frequency_array_RT, frequency_array_RT]))
     
     ###########################################################################
-    # Loads Fundamental frequency and Overtones from file
+    # Loads Fundamental frequency and Overtones from file (common/runtimeFiles.py)
     ###########################################################################
-    @staticmethod
-    def load_frequencies_file():
-        data  = loadtxt(Constants.cvs_peakfrequencies_path)
-        peaks_mag = data[:,0]
-        #peaks_phase = data[:,1] #unused at the moment
-        return peaks_mag
+    load_frequencies_file = staticmethod(runtimeFiles.load_frequencies_file)
     
     # VER 0.1.6 loads the real time value of resonance frequency file 
     def load_frequencies_file_RT(self):
@@ -1255,7 +1019,6 @@ class SerialProcess(multiprocessing.Process):
                 self._last_valid_rt_frequencies = peaks_mag_RT.copy()
                 return peaks_mag_RT
             else:
-                # print(TAG, "Warning: RT frequencies file is empty, using last valid frequencies")
                 if self._last_valid_rt_frequencies is not None:
                     return self._last_valid_rt_frequencies
 
@@ -1268,8 +1031,7 @@ class SerialProcess(multiprocessing.Process):
                     np.savetxt(path_RT, np.column_stack([base_freqs, base_freqs]))
                     return base_freqs
                     
-        except (IOError, ValueError) as e:
-            # print(TAG, f"Warning: Could not load RT frequencies file ({str(e)}), using last valid frequencies")
+        except (IOError, ValueError):
             if self._last_valid_rt_frequencies is not None:
                 return self._last_valid_rt_frequencies
 
@@ -1316,6 +1078,3 @@ class SerialProcess(multiprocessing.Process):
         return freq_all, mag_all, phase_all
       
     
-# Instantiate the process and run the method 'run' of the class
-#a=SerialProcess(multiprocessing.Process)
-#a.run()

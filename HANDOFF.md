@@ -2,7 +2,7 @@
 
 > Technical starting point to continue development of the software and of the
 > `impedance-analysis` branch. Working language: Italian in chat, English in the repo.
-> Last updated: 2026-10-02.
+> Last updated: 2026-10-22.
 >
 > Starting a new session: paste [`docs/SESSION_PROMPT.md`](docs/SESSION_PROMPT.md)
 > as the first message. It is a shortcut into this file, not a replacement for it.
@@ -328,7 +328,10 @@ then, and the config flag alone is sampled once per sweep, so a 0 / 1 / 0 could 
 (bench, thermal latch-up test). Same mechanism as Read PID -- `tec_reset_request` on the parser,
 `common/tecReset.reset_sequence()` between two sweeps, "TEC reset done by the acquisition: X0, X1,
 X0" in the System Log. Every X the process forwards from the flag is logged too ("TEC switched by
-the acquisition: X1"), as the PID parameters are. **Bench, 2026-09-10, impedance worktree**: latch-up
+the acquisition: X1"), as the PID parameters are. Since `f05fbb6` (OPTIMIZATION_PLAN D2) the Standby
+button sends that same `reset_sequence()` through `_serial_write`, so the commands and the pauses have one
+definition; `Temperature_Control_OFF` lends it `_tec_off_state()`, its GUI and config.txt half, for the
+end of the sequence. **Bench, 2026-09-10, impedance worktree**: latch-up
 forced at 10 °C, one WARNING line; RESET requested 11:45:15, "TEC reset done" 11:45:21, "error
 cleared" 11:45:22; ON then T SET 25, one "TEC switched: X1", no further error.
 
@@ -407,7 +410,9 @@ just the peak. Three things since `3cefc79`:
   process is seen to have exited `multiprocessing` keeps its object in its children list — which
   holds the parser, which holds every queue, which holds the semaphores. Closing the queues alone left
   75 of 93 descriptors (bench: 97 before the second START instead of ~15); join + close +
-  `active_children()` + `gc.collect()` leaves the base.
+  `active_children()` + `gc.collect()` leaves the base. Since `4c9003e` (2026-10-22) the parser is
+  **never started** — it has no `run()` and only holds the queues and Events — so the only child is the
+  acquisition process; `close()` still walks both objects and copes with the unstarted one.
 - The System Log prints "open file descriptors: N of limit M" on every START and STOP. A leak is a
   slope there. **Bench, 2026-09-10, three cycles with every auxiliary window open during the run**:
   before START 16 / 24 / 24, after STOP 118 / 118 — a fixed 8 after the first cycle, no growth.
@@ -457,6 +462,11 @@ on how the GUI timer fell against the process (95 duplicate rows in 486 on 2026-
   cycle, and `Relative_time`, `Date`/`Time` (`CSVsave_Multi(..., when_s=)`) and the sampling readout come from
   it, never from `now()` in the worker — two cycle ends drained in one GUI tick would otherwise share one stamp
   (measured at the first bench run, three pairs 0.00 s apart after 13–18 s gaps).
+- that instant is a **true Unix epoch**, `int(time() * 1e6)` (since 2026-11-06, `e19d896`). It used to be
+  "naive local `now()` − naive 1970-01-01", local wall-clock seconds posing as an epoch, and `localtime(when_s)`
+  added the UTC offset a second time: every `Date`/`Time` was +1 h (CET) or +2 h (CEST). ⚠️ Never build an epoch
+  from a naive `datetime`; anything that goes through `localtime()` must start from `time()`. Same fix in Q-1
+  (`3365c16`).
 
 ⚠️ Never gate a write on a value from another queue. ⚠️ Serial and Calibration post two-element temperature
 messages and flag no cycle end: the single-frequency datalog is written on every call, as before.
@@ -782,6 +792,29 @@ programmer sketch, firmware `'S'`, host query, sidebar and window title; **firmw
 `0.1.5d`** (2026-10-02), whose sweep average no longer carries the previous point. All see
 CHANGELOG.
 
+### The README and its figures (2026-11-11)
+
+`10b1cb1`. The README is the front page: QCM technique, instrument and circuit, installation, operation,
+output data, serial protocol, peak detection, tracking sweep, the chain from a sweep to f_n and D_n,
+architecture, how to modify the code, limits. No reconstructed history, tag table or roadmap any more.
+Keep it aligned when a constant of § 9's table, the protocol or the chain changes.
+
+- **Figures** live in `docs/figures/`, in the **style of the impedance-analysis README** (palette
+  `#0b0b0b / #52514e / #8a8984 / #e4e3df`, series `#2a78d6`; media air `#929292`, water `#2a78d6`,
+  isopropanol `#159570`). `measurement_circuit.svg` is the branch's drawing (caption without the
+  `docs/schematic/` path, which main does not have); `software_blocks.svg` and `software_architecture.svg`
+  are the branch's, rewritten for the main chain; `serial_protocol.svg` is new. All hand-written SVG:
+  edit the text, do not regenerate.
+- **fig1–fig5** come from `docs/figures/make_readme_figures.py`, which calls `core/resonance.py`,
+  `Constants` and `CalibrationProcess`'s detection functions: run it from `software/` with the
+  anaconda base Python (numpy 1.21, `np.int` in `savitzky_golay`) and the dump directory as argument,
+  `~/Documents/openqcm-next-data_20260911` (2026-09-11 air/water/IPA, firmware 0.1.5c). A change of the
+  chain or of a constant means regenerating them and updating the table of § 7.5.
+- **Screenshots**: board 1886, 2026-11-11, real MainWindow on screen in a private cwd, TEC at
+  25.00 °C, SET REF + N-SCALE at 100 s, grab at 7 min. ⚠️ **STOP switches the TEC off**
+  (`Temperature Control OFF` on every stop): a harness that stops a warm-up run and starts the measured
+  one must send ON again in between, or the second run is uncontrolled (first attempt: 26.0 → 26.4 °C).
+
 ### Asking the board a question while it may still be talking
 
 ⚠️ **The board sweeps once per command and reads serial only at the top of `loop()`**, so a sweep
@@ -1100,6 +1133,25 @@ Moving work between the branches: **cherry-pick**, as in §2 — never `git merg
 
 ## 5. Planned technical tasks (on `main`)
 
+> ✅ **OPTIMIZATION_PLAN item B1 done on `main`** (`d1d6861`, 2026-11-10): `_update_plot` redraws the curves only
+> when `Worker.get_data_revision()` or `_plot_view_key()` moved (reference, N-SCALE, chips, single-mode overtone, theme,
+> Tec Current window, time-axis origin); START and `clear()` set `_plot_dirty`. ⚠️ **Anything new that changes what the
+> plots draw without new data must enter `_plot_view_key()`**, or the panel keeps the old picture until the next sweep.
+> The key is compared as its repr on purpose: a reference taken during the warm-up is NaN. A skipped tick still undoes
+> a mouse zoom in Y (`_reassert_yranges`, `5e3bc08`): it re-imposes only the ranges the last redraw set
+> (`_yrange_last`, filled by `_set_yrange_forced`). Numbers in the plan's B1 row.
+> On `impedance-analysis` as `e99bb98` + `b0c08e9`, plus the branch's own `5bcc168` (`_diss_mode` in the key,
+> `consume_queue_GB_multi` through `_drain`).
+
+
+> 📌 **Optimisation plan (2026-10-22)**: [`OPTIMIZATION_PLAN.md`](OPTIMIZATION_PLAN.md) — read-only audit of
+> both worktrees, approved by Marco, executed one item at a time: unused code, inefficiencies (each with a
+> number measured on real code or on the board) and structure, every item classified main / shared /
+> branch with its cherry-pick impact, plus what is deliberately *not* worth doing. It supersedes
+> `CLEANUP_PLAN.md` and the untracked `CODE_ANALYSIS.md` as input (both re-checked at HEAD there). Its
+> verification rests on a replay harness — the real process classes against a fake firmware on a pty,
+> fed with the 45 dumps of 2026-09-11 — because `main` has no test suite: equal parser messages and
+> runtime files before and after a change. Item status lives in that file.
 
 > 📌 **Source-code cleanup**: a full plan already exists in
 > [`CLEANUP_PLAN.md`](CLEANUP_PLAN.md) — produced by a read-only audit on
@@ -1137,6 +1189,11 @@ lives inside the window that will not open. Two work items, in order:
    bar says what is missing, Peak Detection stays reachable), while **paths inside a
    running measurement raise and stop cleanly**, because there the file must exist and
    carrying on would publish meaningless numbers.
+   First brick in place (`302c03e`, OPTIMIZATION_PLAN D1): `load_frequencies_file()` has one
+   implementation, `common/runtimeFiles.py`, and the five former copies (Serial, Multiscan, worker,
+   mainWindow, plot_sweep_spline) delegate to it, so the tolerant read will land everywhere at once.
+   It still raises on a missing or one-row file, on purpose: `Worker.reset_buffers` relies on that
+   to stop START early, and changing it belongs to this item, not to a move.
    Verification: rename the files, start the GUI, check it comes up and shows the
    message instead of dying.
 2. **Then `config.txt` can follow.** It is the last tracked runtime file, read at
@@ -1377,8 +1434,11 @@ roadmap). ⚠️ Each Q-1-inspired change needs a **detailed plan + explicit app
   (4-6 / 9-11 MHz), flag when all expected overtones are zero, auto-detect QCM type (5/10 MHz),
   tune the magnitude/phase cross-validation threshold. Two-phase detection already exists in
   `processors/Calibration.py` (`peak_detection_qcm_fundamental` / `..._overtones`).
-- **Windows serial anti-jitter**: add `sleep(0.001)` inside the `inWaiting()` read loop
-  (`Serial.py:826`, currently a tight busy-wait) to reduce Windows scheduler jitter.
+- ~~**Windows serial anti-jitter**~~ — done on 2026-10-22 (`438dfbf`, OPTIMIZATION_PLAN A1), and the reason
+  turned out to be larger than jitter: the read loops of all three processes spun at full speed for the
+  whole sweep (`read(0)` returns at once). Measured on the board: a multiscan process went from 78.7 % to
+  11.9 % of a core, 8.13 s per cycle either way. A turn with nothing waiting now sleeps 1 ms, and the
+  end-of-sweep `'s'` is looked for in the chunk just read, not in the whole buffer.
 - **Minor / defensive**: `FileManager.create_dir(None)` raises `TypeError`; `file_exists(None)`
   returns `None`. (`Constants.environment` is now the production 8, see §3.)
 
@@ -1430,8 +1490,9 @@ selectable).
   known to git", and a merge complaining about local modifications to those same files — that is the
   `skip-worktree` bit: diagnose with `git ls-files -v | grep ^S`.
 
-- ⚠️ **Mixed line endings, and no `.gitattributes`.** 42 `.py` files are LF and five are CRLF
-  (`fileStorage`, `switcher`, `Sigma_Clip`, `ReadLine`, `Calibration`). Two consequences. **On
+- ⚠️ **Mixed line endings, and no `.gitattributes`.** 38 `.py` files are LF and three are CRLF
+  (`fileStorage`, `switcher`, `Calibration`; `Sigma_Clip` and `ReadLine`, the other two, were removed as dead in
+  `72062b6`). Two consequences. **On
   Windows**, set `git config --global core.autocrlf false` *before cloning*, or git rewrites every
   file at checkout and the clone looks entirely modified. **When editing with a script**, read and
   write in binary: `open(p).read()` uses universal newlines and `write()` emits `'\n'`, which

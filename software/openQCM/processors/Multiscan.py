@@ -2,13 +2,12 @@ import multiprocessing
 from openQCM.core.ringBuffer import RingBuffer
 from openQCM.core.constants import Constants
 from openQCM.core import resonance
-from openQCM.common.fileStorage import FileStorage
 from openQCM.common import sweepDump as SweepDump
+from openQCM.common import runtimeFiles
 from openQCM.common.pidQuery import read_pid
 from openQCM.common.tecReset import reset_sequence
 from openQCM.common.tecStatus import decode_error_register, report_error_changes
 from openQCM.common.logger import Logger as Log
-from openQCM.common.switcher import Overtone_Switcher_5MHz, Overtone_Switcher_10MHz
 from time import time
 import serial
 from serial.tools import list_ports
@@ -16,16 +15,8 @@ import numpy as np
 from numpy import loadtxt
 from openQCM.core.averaging import robust_mean
 
-from progressbar import Bar, Percentage, ProgressBar, RotatingMarker,Timer
-
-from openQCM.util.ReadLine import ReadLine as rl
-
 from time import sleep
 
-from numpy import loadtxt
-
-# DEV RAWDATA
-from openQCM.common.architecture import Architecture,OSType
 
 TAG = ""#"[Multiscan]"
 
@@ -47,19 +38,12 @@ class MultiscanProcess(multiprocessing.Process):
         # initializations
         self.polyfitted_all = None
         self.coeffs_all = None
-        self.polyfitted_all_phase = None
-        self.coeffs_all_phase = None
         
         # loads Calibration (baseline correction) from file
         (self.freq_all,self.mag_all,self.phase_all) = self.load_calibration_file()
         
         # Baseline correction: input signal Amplitude (sweep all frequencies)
         (self.polyfitted_all,self.coeffs_all)=self.baseline_correction(self.freq_all,self.mag_all,Constants.BASELINE_POLY_ORDER)
-        self.mag_beseline_corrected_all= self.mag_all-self.polyfitted_all
-        
-        # Baseline correction: input signal Phase (sweep all frequencies)
-        (self.polyfitted_all_phase,self.coeffs_all_phase)=self.baseline_correction(self.freq_all,self.phase_all,Constants.BASELINE_POLY_ORDER)
-        self.phase_beseline_corrected_all= self.phase_all-self.polyfitted_all_phase 
         return self.coeffs_all
 
 
@@ -74,8 +58,6 @@ class MultiscanProcess(multiprocessing.Process):
         points = Spline_points
         # sweep counter
         self._k= k
-        # current overtones number 
-        self._overtone_number = overtone_number
         # evaluated polynomial coefficients
         self._coeffs_all = coeffs_all
         # frequency range, samples number
@@ -84,7 +66,6 @@ class MultiscanProcess(multiprocessing.Process):
         # support vectors
         self._Xm = Xm
         self._Xp = Xp
-        self._filtered_mag = np.zeros(samples)
         # save current data 
         mag   = self._Xm
         phase = self._Xp 
@@ -184,19 +165,24 @@ class MultiscanProcess(multiprocessing.Process):
 #              self._temperature_mean = 0
 # =============================================================================
              
-        # TIME EPOCH TODO 
+        # TIME: true Unix epoch in microseconds
         # ---------------------------------------------------------------------
-        import datetime
-        epoch = datetime.datetime(1970, 1, 1, 0, 0) #offset-naive datetime
+        # ⚠️ time(), not "naive local now() - naive 1970-01-01". That difference
+        # is LOCAL wall-clock seconds posing as an epoch, and the datalog turns
+        # the stamp back into Date/Time with localtime(), which adds the UTC
+        # offset a second time: every multiscan row was ahead of the clock by
+        # the offset, +1 h in CET and +2 h in CEST (found 2026-11-06 on the
+        # bench: file 14-08-58, first row 15:10). Plots and Relative_time are
+        # differences of stamps from this same clock and never moved. Same fix
+        # as openQCM Q-1 3365c16.
         ts_mult = 1e6
-        
-        # TODO the Time is now and it is hard 
+
         if overtone_number == 0:
-            self._my_time = (int((datetime.datetime.now() - epoch).total_seconds()*ts_mult)) #datetime.datetime.utcnow()
+            self._my_time = int(time() * ts_mult)
         # ---------------------------------------------------------------------
-        
+
         # time array for each harmonic
-        self._my_time_array[overtone_number] = (int((datetime.datetime.now() - epoch).total_seconds()*ts_mult))
+        self._my_time_array[overtone_number] = int(time() * ts_mult)
         
         # TODO ADD BUFFER MEASUREMENT DATA TO THE PARSER QUEUE
         # ------------------------------------------------------
@@ -294,22 +280,11 @@ class MultiscanProcess(multiprocessing.Process):
         # VER 0.1.6 Instantiate a ParserProcess class for TEC current
         self._parser_current_tec = parser_process
         
-        self._dummy = True
-        
         self.temperature_set_old = 0
         self.cycling_time_set_old = 0
         self.P_share_set_old = 0
         self.I_share_set_old = 0
         self.D_share_set_old = 0
-        
-        # self.Temperature_Pid_default = [0, 0, 0, 0, 0]
-        self.Temperature_Pid_default = [self.temperature_set_old, 
-                                        self.cycling_time_set_old, 
-                                        self.P_share_set_old, 
-                                        self.I_share_set_old, 
-                                        self.D_share_set_old]
-        # self.temperature_set_old = loadtxt(Constants.manual_frequencies_path)
-        self.Temperature_Pid_default = loadtxt(Constants.manual_frequencies_path)
         
         #DEV 
         # control temperature switch default value 
@@ -337,17 +312,13 @@ class MultiscanProcess(multiprocessing.Process):
         self._temperature_buffer_0 = RingBuffer(self._environment)
         self._frequency_buffer_1   = RingBuffer(self._environment)
         self._dissipation_buffer_1 = RingBuffer(self._environment)
-        self._temperature_buffer_1 = RingBuffer(self._environment)
         self._frequency_buffer_2   = RingBuffer(self._environment)
         self._dissipation_buffer_2 = RingBuffer(self._environment)
-        self._temperature_buffer_2 = RingBuffer(self._environment)
         self._frequency_buffer_3   = RingBuffer(self._environment)
         self._dissipation_buffer_3 = RingBuffer(self._environment)
-        self._temperature_buffer_3 = RingBuffer(self._environment)
         # TODO 5M
         self._frequency_buffer_4   = RingBuffer(self._environment)
         self._dissipation_buffer_4 = RingBuffer(self._environment)
-        self._temperature_buffer_4 = RingBuffer(self._environment)
         
         self._frequency_buffer_0_a   = RingBuffer(self._environment)
         self._frequency_buffer_1_a  = RingBuffer(self._environment)
@@ -418,8 +389,6 @@ class MultiscanProcess(multiprocessing.Process):
         # VER 0.1.4
         # current values of resonance frequency array 
         self.freq_res_current_array = [None, None, None, None, None]
-        # just another dummy counter
-        self._just_another_counter = 0
         
         # VER 0.1.6 TEC electrical current value 
         self._current_tec = 0 
@@ -493,7 +462,6 @@ class MultiscanProcess(multiprocessing.Process):
         """  
         
         # init error and flag parameters
-        self._flag_error = 0
         self._flag_error_usb = 0
         self._err1 = 0
         self._err2 = 0
@@ -512,8 +480,6 @@ class MultiscanProcess(multiprocessing.Process):
 
         # init readline object 
         # line = rl(self._serial)
-        
-        frequencies_file_length = 0
         
         # set initial values of sweep buffer 
 # =============================================================================
@@ -536,7 +502,6 @@ class MultiscanProcess(multiprocessing.Process):
             # how many overtones make one cycle: the datalog writes one row per
             # cycle, on the temperature message of the last one (elaborate_multi)
             self._overtones_in_cycle = len(frequencies_file)
-            frequencies_file_length = len(frequencies_file)
             
             # Get array sweep paramaters 
             (startF, stopF, stepF, readF, 
@@ -556,11 +521,7 @@ class MultiscanProcess(multiprocessing.Process):
                 # creates a timestamp
                 timestamp = time()
                 
-                # init frequency, dissipation and temperature ring buffer 
                 self._environment = Constants.environment
-                self._frequency_buffer   = RingBuffer(self._environment)
-                self._dissipation_buffer = RingBuffer(self._environment)
-                self._temperature_buffer = RingBuffer(self._environment)
                 
                 # Initializes the progress bar  
                 # bar = ProgressBar(widgets=[TAG,' ', Bar(marker='>'),' ',Percentage(),' ', Timer()], maxval=self._environment).start() #
@@ -592,7 +553,6 @@ class MultiscanProcess(multiprocessing.Process):
                     data_f = np.linspace(0,0,samples)
                     
                     overtone_index = 0
-                    self._boolean_buffer_length = 0
                     
                     # cycle on all overtones 
                     for overtone_index in range(len(frequencies_file)):
@@ -642,7 +602,13 @@ class MultiscanProcess(multiprocessing.Process):
                                     
                                     # DEBUG_0.1.1a
                                     self.byte_at_port = self._serial.inWaiting()
-                                    buffer += self._serial.read(self.byte_at_port).decode(Constants.app_encoding)
+                                    # Nothing waiting: yield for a millisecond. read(0)
+                                    # returns at once, so without this the loop turned
+                                    # ~350 000 times per sweep at 100 % of a core.
+                                    if self.byte_at_port == 0:
+                                        sleep(0.001)
+                                    chunk = self._serial.read(self.byte_at_port).decode(Constants.app_encoding)
+                                    buffer += chunk
                                     
                                     # check the time elapsed in serial read loop
                                     _time_elapsed = time() - timeStart
@@ -656,8 +622,10 @@ class MultiscanProcess(multiprocessing.Process):
                                     # TODO use read line to decrease sampling time 
                                     # buffer += line.readline().decode() 
                                     
-                                    # check for EOM character 
-                                    if 's' in buffer:
+                                    # check for EOM character: only the end-of-sweep
+                                    # line carries an 's', so the chunk just read is
+                                    # where it appears -- no need to rescan the buffer
+                                    if 's' in chunk:
                                         # print (_time_elapsed)
 # =============================================================================
 #                                         # reset input output buffer
@@ -994,7 +962,6 @@ class MultiscanProcess(multiprocessing.Process):
                                 self.elaborate_ampli_phase_multi(overtone_index, coeffs_all, readF[overtone_index], data_mag, data_ph)
                             
                             except ValueError:
-                                self._flag_error = 1
                                 #if k > self._environment:
                                 #   print(TAG, "WARNING (ValueError): miscalculation")
                                 # self._flag_error_usb = 1
@@ -1003,7 +970,6 @@ class MultiscanProcess(multiprocessing.Process):
 
                                 
                             except:
-                                self._flag_error = 1
                                 #if k > self._environment:
                                 #   print(TAG, "WARNING (ValueError): miscalculation")
                                 # self._flag_error_usb = 1
@@ -1046,7 +1012,6 @@ class MultiscanProcess(multiprocessing.Process):
                         self._err1 = 0
                         self._err2 = 0
                         self._flag_error_usb = 0
-                        self._boolean_buffer_length = 0 
                     
                     
                     # Increases sweep counter 
@@ -1061,15 +1026,6 @@ class MultiscanProcess(multiprocessing.Process):
                 # -------------------------------------------------------------
                 
                 self._serial.close()
-    
-    def get_Temperature_set_Serial(self, value_T_set):
-        return value_T_set
-    
-    def _TempCtrl(self):
-        param = loadtxt(Constants.manual_frequencies_path)
-        temperature_set = param[0]
-        temperature_msg = 'T' + str(int(temperature_set)) + '\n'
-        self._serial.write(temperature_msg.encode())
     
     def _Temperature_PID_control(self): 
         param = loadtxt(Constants.manual_frequencies_path)
@@ -1448,80 +1404,6 @@ class MultiscanProcess(multiprocessing.Process):
         
         return(start, stop, SG_win_size, SP_factor) 
     
-    def get_readFREQ(self, samples, overtone):
-        # init temp var
-        startF = []
-        stopF = []
-        SG_window_size = []
-        spline_factor = []
-        fStep = []
-        spline_points= []
-        
-        
-        # Loads frequencies from calibration file
-        peaks_mag = self.load_frequencies_file()
-        # get numbers of overtones stored in calibration
-        # peaks_mag_length = len(peaks_mag)
-        
-        # 10 MHz quartz resonators
-        if (peaks_mag[0] >9e+06 and peaks_mag[0]<11e+06):
-            # get multiscan sweep paramters 
-            (startF_temp, 
-             stopF_temp, 
-             SG_window_size_temp, 
-             spline_factor_temp) = self.getMultiscanParameters_10Mhz(peaks_mag, overtone)
-
-            # assign multiscan sweep param for 10 MHz quartz resonators
-            # TODO I do not like manage the list in this way try numpy array here 
-            startF.append(startF_temp)
-            stopF.append(stopF_temp)
-            SG_window_size.append(SG_window_size_temp)
-            spline_factor.append(spline_factor_temp)
-            
-            # Sets the frequency step 
-            fStep_temp = (stopF_temp - startF_temp)/(samples - 1)
-            # assing value 
-            fStep.append(fStep_temp)
-            
-            # set spline points
-            spline_points_temp = int( (stopF_temp - startF_temp) ) + 1
-            # assing value
-            spline_points.append(spline_points_temp)
-            
-            # set frequencies array 
-            frequencies_array_temp = np.arange(samples) * (fStep_temp) + startF_temp 
-        
-        # 5 MHz quartz resonators
-        if (peaks_mag[0] >4e+06 and peaks_mag[0]<6e+06):
-            # get multiscan sweep paramters 
-            (startF_temp, 
-             stopF_temp, 
-             SG_window_size_temp, 
-             spline_factor_temp) = self.getMultiscanParameters_5Mhz(peaks_mag, overtone)
-
-            # assign multiscan sweep param for 5 MHz quartz resonators
-            # TODO I do not like manage the list in this way try numpy array here 
-            startF.append(startF_temp)
-            stopF.append(stopF_temp)
-            SG_window_size.append(SG_window_size_temp)
-            spline_factor.append(spline_factor_temp)
-            
-            # Sets the frequency step 
-            fStep_temp = (stopF_temp - startF_temp)/(samples - 1)
-            # assing value 
-            fStep.append(fStep_temp)
-            
-            # set spline points
-            spline_points_temp = int( (stopF_temp - startF_temp) ) + 1
-            # assing value
-            spline_points.append(spline_points_temp)
-            
-            # set frequencies array 
-            frequencies_array_temp = np.arange(samples) * (fStep_temp) + startF_temp 
-        
-        return frequencies_array_temp
-        
-    
     # VER 0.1.4
     # set the current values of resonance frequencies in file 
     def set_frequencies_RT(self, overtone_RT, frequency_RT):
@@ -1536,13 +1418,8 @@ class MultiscanProcess(multiprocessing.Process):
         path_RT = Constants.cvs_peakfrequencies_RT_path
         np.savetxt(path_RT, np.column_stack([frequency_array_RT, frequency_array_RT]))    
     
-    # LOAD FREQUENCIES FILE 
-    @staticmethod
-    def load_frequencies_file():
-        data  = loadtxt(Constants.cvs_peakfrequencies_path)
-        peaks_mag = data[:,0]
-        #peaks_phase = data[:,1] #unused at the moment
-        return peaks_mag
+    # LOAD FREQUENCIES FILE (one implementation, common/runtimeFiles.py)
+    load_frequencies_file = staticmethod(runtimeFiles.load_frequencies_file)
     
     # VER 0.1.4
     # load file containing the current values of resonance frequencies 
@@ -1584,11 +1461,6 @@ class MultiscanProcess(multiprocessing.Process):
         phase_all = data[:,2]
         return freq_all, mag_all, phase_all
 
-    # GET SWEEP PARAMTERS 
-    def get_sweep_parameters(): 
-        # TODO develop if necessary a simple get sweep param
-        print ("GET SWEEP PARAMETERS HERE")
-    
     # TODO get all overtone  
     @staticmethod
     def get_speeds():

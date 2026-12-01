@@ -3,16 +3,14 @@ from multiprocessing import Queue
 from openQCM.core.constants import Constants, SourceType
 from openQCM.processors.Parser import ParserProcess
 from openQCM.processors.Serial import SerialProcess
-from openQCM.processors.SocketClient import SocketProcess
 from openQCM.processors.Calibration import CalibrationProcess
 from openQCM.processors.Multiscan import MultiscanProcess
 from openQCM.common.fileStorage import FileStorage
+from openQCM.common import runtimeFiles
 from openQCM.common.logger import Logger as Log
 from openQCM.core.ringBuffer import RingBuffer
 import numpy as np
 from time import time
-from numpy import loadtxt
-import datetime
 
 # VER 0.1.2
 from time import strftime, localtime
@@ -66,16 +64,15 @@ class Worker:
         # TODO AMPLI init the queue for amplitude sweep 
         self._queue_A_multi = Queue()
         self._queue_P_multi = Queue()
-        self._queue_F_SWEEP_multi = Queue()
         # lines the acquisition process wants the operator to read
         self._queue_message = Queue()
         # the controller's PID as read by the acquisition process on request
         self._queue_pid = Queue()
         self._pid_reported = None
-        
-        # TODO AMPLI init the list of array for amplitude sweep
-        self._A_multi = None 
-        self._P_multi = None 
+        # B1 (OPTIMIZATION_PLAN): bumped once per consume call that took at
+        # least one message feeding something _update_plot draws. The window
+        # redraws only when this moved (or its own view state changed).
+        self._data_revision = 0
         
 # =============================================================================
 #         array_zero = self._zerolistmaker(Constants.SAMPLES)
@@ -123,8 +120,6 @@ class Worker:
         self._cycle_end = False
         self._cycle_F = None
         self._cycle_D = None
-        # total number of overtone 
-        self._number_of_peaks = 0
         
         # VER 0.1.4
         # TEC status var
@@ -142,7 +137,6 @@ class Worker:
         self._calibration_cancelled = False
 
         # others
-        self._QCS_on = QCS_on # QCS installed on device (unused now)
         self._port = port     # serial port 
         # overtones (str) if 'serial' is called
         # QCS (str) if 'calibration' is called 
@@ -160,9 +154,6 @@ class Worker:
         self._fStep    = None # sample rate
         self._overtone_name  = None # fundamental/overtones name (str)
         self._overtone_value = None # fundamental/overtones value(float)
-        
-        # MULTI 
-        self._readFREQ_array = None 
         
         self._count = 0 # sweep counter
         self._flag = True
@@ -190,8 +181,6 @@ class Worker:
         # in epoch microseconds; the two are not interchangeable.
         self._last_datalog_write = None
         # init a ring buffer of corresponding size 
-        # VER 0.1.4 TODO checkthe default smapling time 
-        SAMPLING_TIME_DEFAULT = 7
         self.ring_buffer_len =  1
         
         # init a list of ring buffer 
@@ -316,18 +305,16 @@ class Worker:
                 print(TAG, "Sample rate: {}Hz".format(Constants.calibration_fStep))
                
                
-            # START MULTI SCAN FREQUENCY PROCESS 
-            elif self._source == SourceType.multiscan: 
-                # self._readFREQ = self._acquisition_process.get_readFREQ(self._samples)
-                # get the number of total peaks in PeakFrequencies.txt
-                data  = loadtxt(Constants.cvs_peakfrequencies_path)
-                peaks_mag = data[:,0]
-                self._number_of_peaks = len(peaks_mag) - 1
             
-            # START PROCESSES ACQUISITION and PARSER 
+            # START THE ACQUISITION PROCESS
             # -----------------------------------------------------------------
+            # The parser is NOT started: ParserProcess has no run() of its own,
+            # it only holds the queues and the request Events, and the
+            # acquisition process already received it unstarted (pickled by the
+            # start() above). Starting it spawned an interpreter that imported
+            # the application and exited at once: 1.3 s of CPU and 94 MB per
+            # START, measured, for nothing.
             self._acquisition_process.start()
-            self._parser_process.start()
             
             # VER 0.1.2
             # format the log data file: one fresh timestamp per START press.
@@ -411,7 +398,7 @@ class Worker:
                 # wait for a while
                 sleep(1)
 
-        # TODO check if it is necessary to terminate parser
+        # the parser is never started (see start()); stop() only sets its Event
         self._parser_process.stop()
         
         print(TAG, 'Running processes stopped...')
@@ -420,27 +407,12 @@ class Worker:
         Log.i(TAG, "Processes finished")
         
     
-    # TODO DELETE TEMPERATURE FUNCTION 
-    def get_Temperature_set_Worker(self, value):
-         print ("SET TEMPERATURE WORKER")
-         self._acquisition_process.get_Temperature_set_Serial(value)
-        
-    # TODO DELETE TEMPERATURE FUNCTION 
-    def my_stop(self):
-        self._acquisition_process.serial_close()
-    
-    # TODO DELETE TEMPERATURE FUNCTION 
-    def serial_write(self, port, message):
-        # self._acquisition_process.open(port)
-        self._acquisition_process.write(port, message.encode())
-                    
     ###########################################################################
     # Empties the internal queues, updating data to consumers
     ###########################################################################    
     def consume_queue1(self):
         # queue1 for serial data: amplitude
-        while not self._queue1.empty():
-            self._queue_data1(self._queue1.get(False))
+        self._drain(self._queue1, self._queue_data1)
     
     def consume_queue2(self):
         # queue2 for serial data: phase
@@ -450,29 +422,37 @@ class Worker:
     # FREQUENCY 
     def consume_queue3(self):
         # queue3 for elaborated data: resonance frequency
-        while not self._queue3.empty():
-            self._queue_data3(self._queue3.get(False))
+        self._drain(self._queue3, self._queue_data3)
             
     def consume_queue4(self):
         # queue3 for elaborated data: Q-factor/Dissipation
-        while not self._queue4.empty():
-            self._queue_data4(self._queue4.get(False))    
+        self._drain(self._queue4, self._queue_data4)    
            
     def consume_queue5(self):
         # queue3 for elaborated data: Temperature
-        while not self._queue5.empty():
-            self._queue_data5(self._queue5.get(False)) 
+        self._drain(self._queue5, self._queue_data5) 
             
     # VER 0.1.6 consume TEC current date queue        
     def consume_queueCurrentTec(self): 
         # queue3 for elaborated data: current TEC
-        while not self._queueCurrentTec.empty():
-            self._queue_data_CurrentTec(self._queueCurrentTec.get(False))        
+        self._drain(self._queueCurrentTec, self._queue_data_CurrentTec)        
     
     def consume_queue6(self):
         # queue3 for elaborated data: errors
-        while not self._queue6.empty():
-            self._queue_data6(self._queue6.get(False))
+        self._drain(self._queue6, self._queue_data6)
+
+    def _drain(self, queue, handler):
+        """Empty ``queue`` into ``handler``; one revision step if anything came."""
+        took = False
+        while not queue.empty():
+            handler(queue.get(False))
+            took = True
+        if took:
+            self._data_revision += 1
+
+    def get_data_revision(self):
+        """Moves whenever a consume call brought data _update_plot draws (B1)."""
+        return self._data_revision
 
     def consume_queue_pid(self):
         # the answer to a Read PID the acquisition process was asked to make
@@ -511,13 +491,11 @@ class Worker:
             
     def consume_queue_F_multi(self): 
         # consume the parser queue until is empty
-        while not self._queue_F_multi.empty():
-            # get the data from the parser queue and put it in the circular buffer
-            self._queue_data_F_multi(self._queue_F_multi.get(False))
+        # get the data from the parser queue and put it in the circular buffer
+        self._drain(self._queue_F_multi, self._queue_data_F_multi)
         
     def consume_queue_D_multi(self):   
-        while not self._queue_D_multi.empty():
-            self._queue_data_D_multi(self._queue_D_multi.get(False))
+        self._drain(self._queue_D_multi, self._queue_data_D_multi)
         
     def _queue_data_F_multi(self, data):
         # Add values
@@ -587,8 +565,7 @@ class Worker:
     
     
     def consume_queue_A_multi(self):
-        while not self._queue_A_multi.empty():
-            self._queue_data_A_multi(self._queue_A_multi.get(False))
+        self._drain(self._queue_A_multi, self._queue_data_A_multi)
 
     # The phase sweep travels on its own queue. Until this existed the queue was
     # filled by MultiscanProcess on every sweep and drained by nobody, so it
@@ -662,7 +639,6 @@ class Worker:
     # FREQUENCY 
     def _queue_data3(self,data):
         #:param data: values to add for Resonance frequency :type data: float.
-        self._t1_store = data[0] # time (unused)
         self._d1_store = data[1] # data
         self._t1_buffer.append(data[0])
         self._d1_buffer.append(data[1])
@@ -671,7 +647,6 @@ class Worker:
     def _queue_data4(self,data):
         # Additional function: exports processed data in a file if export box is checked.
         #:param data: values to add for Q-factor/dissipation :type data: float.
-        self._t2_store = data[0] # time (unused)
         self._d2_store = data[1] # data
         self._t2_buffer.append(data[0])
         self._d2_buffer.append(data[1])
@@ -711,13 +686,14 @@ class Worker:
                 
             # MULTI 
             elif self._source == SourceType.multiscan:
-                epoch= datetime.datetime(1970, 1, 1, 0, 0) #offset-naive datetime
                 ts_mult=1e6
                 # the PROCESS's clock, from the message itself: the same clock the
                 # rows are stamped with below (a GUI clock read here sat a few ms
-                # after the first message and could put the first row before zero)
+                # after the first message and could put the first row before zero).
+                # The fallback is the same true epoch the process stamps with,
+                # time() in microseconds (see Multiscan.elaborate_multi).
                 self._timestart = int(data[0]) if data[0] and data[0] > 0 else \
-                    (int((datetime.datetime.now() - epoch).total_seconds()*ts_mult))
+                    int(time() * ts_mult)
                 
                 # VER 0.1.3
                 self.time_pre =  self._timestart
@@ -733,7 +709,6 @@ class Worker:
     # VER 0.1.6 TEC CURRENT queue data define  
     def _queue_data_CurrentTec(self, data):
         # append new TEC current data to the ring buffer 
-        self._data_current_tec = data[1]
         self._data_current_tec_buffer.append(data[1])
     
         #####
@@ -891,7 +866,6 @@ class Worker:
             if  ( (self._time_store[index_store] - self._timestart)/_millisec > 0 ):
                 
                 # get current time 
-                epoch= datetime.datetime(1970, 1, 1, 0, 0) #offset-naive datetime
                 ts_mult=1e6
                 # ⚠️ The row's instant is the PROCESS's time of the cycle, carried by
                 # the clock message (field 0, the time of the overtone that closed
@@ -904,7 +878,10 @@ class Worker:
                 if self._t3_store and self._t3_store > 0:
                     time_current = int(self._t3_store)
                 else:
-                    time_current = (int((datetime.datetime.now() - epoch).total_seconds()*ts_mult))
+                    # same true epoch as the process's stamps (time() in µs):
+                    # when_s below goes through localtime(), which adds the
+                    # UTC offset itself
+                    time_current = int(time() * ts_mult)
                 
                 # ⚠️ Not int(): the GUI formats this with "{0:.1f}", which is
                 # only meaningful for a float, and truncating a 1.8 s interval
@@ -1171,7 +1148,10 @@ class Worker:
     ###########################################################################
     def reset_buffers(self, samples):
         #:param samples: Number of samples for the buffers :type samples: int.
-        
+
+        # new buffers are new data for the window (B1)
+        self._data_revision = getattr(self, "_data_revision", 0) + 1
+
         # Initialises data buffers
         self._data1_buffer = np.zeros(samples) # amplitude
         self._data2_buffer = np.zeros(samples) # phase
@@ -1187,11 +1167,6 @@ class Worker:
         self._d2_store = 0
         self._d3_store = 0
         
-        # VER 0.1.6 init current value 
-        self._data_current_tec = 0
-        
-        self._t1_store = 0
-        self._t2_store = 0
         self._t3_store = 0
         self._ser_error1 = 0
         self._ser_error2 = 0
@@ -1220,8 +1195,9 @@ class Worker:
         self._P_multi_buffer = []
         self._F_Sweep_multi_buffer = []
         
-        peaks = self._load_frequencies_file()
-        peaks_number = len(peaks)
+        # Kept for its failure, not its value: on a missing or one-row PeakFrequencies.txt
+        # this raises (data[:,0]) and so stops START early, in every mode, as it always has.
+        self._load_frequencies_file()
         
         # TODO IMPORTANT chenge the ninitialization of list of ring buffer 
         # append ring buffer
@@ -1289,29 +1265,7 @@ class Worker:
         elif self._source == SourceType.multiscan:
             return self._readFREQ
     
-    def get_frequency_range_multi(self, samples, overtone):
-        if self._source == SourceType.multiscan:
-            readFREQ_out = self._acquisition_process.get_readFREQ(samples, overtone)
-        return readFREQ_out
-    
-    ############################################################################
-    # Gets overtones name, value and frequency step
-    ############################################################################
-    
-    def get_overtone(self):
-        
-        """
-        :param samples: Number of samples for the buffers :type samples: int.
-        :return: overtone :type overtone: float.
-        :return: frequency range :type readFREQ: float list.
-        """
-        return self._overtone_name,self._overtone_value, self._fStep
-    
-    def _load_frequencies_file(self):
-            data  = loadtxt(Constants.cvs_peakfrequencies_path)
-            peaks_mag = data[:,0]
-            #peaks_phase = data[:,1] #unused at the moment
-            return peaks_mag
+    _load_frequencies_file = staticmethod(runtimeFiles.load_frequencies_file)
         
     def _zerolistmaker(self, n):
         listofzeros = [0] * n

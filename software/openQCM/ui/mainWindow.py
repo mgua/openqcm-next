@@ -8,7 +8,6 @@ from openQCM.ui.mainWindow_ui import Ui_MainWindow
 #from openQCM.ui.ui_info import Ui_Info
 #from openQCM.ui.ui_plots import Ui_Plots
 
-from pyqtgraph import AxisItem
 import pyqtgraph as pg
 
 # from PyQt5 import QtCore, QtGui
@@ -21,7 +20,6 @@ except:
 
 
 from openQCM.core.worker import Worker
-from openQCM.processors.Serial import SerialProcess
 from openQCM.core.constants import Constants, SourceType, ElapsedTimeAxis, NonScientificAxis
 
 from openQCM.ui.popUp import PopUp
@@ -32,10 +30,11 @@ from openQCM.core.sequence import OperationType
 from openQCM.ui.widgets import (_Chevroned, ChevronComboBox,
                                 ChevronSpinBox, ChevronDoubleSpinBox)
 from openQCM.common.logger import Logger as Log
-from openQCM.common.architecture import Architecture,OSType
 from openQCM.common import sweepDump as SweepDump
+from openQCM.common import runtimeFiles
 from openQCM.common import fdLimit
 from openQCM.common.tecStatus import decode_error_register
+from openQCM.common.tecReset import reset_sequence
 
 import numpy as np
 import sys
@@ -45,8 +44,8 @@ import tempfile
 import re
 
 import time
+from types import SimpleNamespace
 from numpy import loadtxt
-from openQCM.core.ringBuffer import RingBuffer
 
 
 from time import sleep
@@ -179,7 +178,6 @@ class MainWindow(QtGui.QMainWindow):
 
         # Shared variables, initial values
         self._plt0 = None
-        self._plt1 = None
         self._plt2 = None
         # TODO 2m self._plt3 DISSIPATION
         # TODO delete
@@ -189,7 +187,6 @@ class MainWindow(QtGui.QMainWindow):
         
         # VER 0.1.6 init references to the line object of PyQtGraph plot 
         self._plt0_line = None 
-        self._plt1_line = None
         self._plt2_line = None
         self._plt4_line = None
         self._pltD_line = None
@@ -210,11 +207,9 @@ class MainWindow(QtGui.QMainWindow):
 
         self._timer_plot = None
         self._readFREQ = None
-        self._QCS_installed = None
         self._ser_control = 0
         self._ser_error1 = 0
         self._ser_error2 = 0
-        self._ser_err_usb= 0
         
         # VER 0.1.4
         # TEC status var
@@ -233,8 +228,17 @@ class MainWindow(QtGui.QMainWindow):
         # Reference variables
         self._reference_flag = False
         self._nscale = False        # Plot Controls > N-SCALE
-        self._vector_reference_frequency = None
-        self._vector_reference_dissipation = None
+        # B1 (OPTIMIZATION_PLAN): _update_plot redraws the curves only when the
+        # worker's data revision or the view state moved. _plot_dirty forces the
+        # next tick to redraw (START, clear()); _plot_drawn_key is what the last
+        # complete redraw was made from, None when it did not complete.
+        self._plot_dirty = True
+        self._plot_drawn_key = None
+        # the Y ranges the last redraw imposed, and the view range each plot
+        # had right after, so a skipped tick can undo a mouse zoom as every
+        # tick used to (_reassert_yranges)
+        self._yrange_last = {}
+        self._yrange_view = {}
         self._vector_1 = None
         self._vector_2 = None
 
@@ -314,19 +318,6 @@ class MainWindow(QtGui.QMainWindow):
         self.get_web_info(True)
         # Gets the QCS installed on the device (not used now)
         # self._QCS_installed = PopUp.question_QCM(self, Constants.app_title, "Please choose the Quartz Crystal Resonator installed on the openQCM-1 Device (default 5MHz if exit)")
-
-        # TODO my serial for temeprature communication
-        self._my_serial = serial.Serial()
-
-        # TODO multi frequency buffer definition # FREQUENCY
-        self._frequency_buffer = RingBuffer(Constants.ring_buffer_samples)
-        self._frequency_buffer_1 = RingBuffer(Constants.ring_buffer_samples)
-        self._frequency_buffer_2 = RingBuffer(Constants.ring_buffer_samples)
-
-        # TODO multi dissipation buffer definition  # DISSIPATION
-        self._dissipation_buffer = RingBuffer(Constants.ring_buffer_samples)
-        self._dissipation_buffer_1 = RingBuffer(Constants.ring_buffer_samples)
-        self._dissipation_buffer_2 = RingBuffer(Constants.ring_buffer_samples)
 
         self.ui.label_Temperature_state.setStyleSheet(self._tec_state_pill("warn"))
 
@@ -426,39 +417,6 @@ class MainWindow(QtGui.QMainWindow):
         self._set_status("disconnected", "Standby")
 
 
-    # https://stackoverflow.com/questions/63182608/colcount-not-working-for-legenditem-in-pyqtgraph-with-pyqt5-library
-    # TODO legend horizontal layout
-    def setColumnCount(self, legend, columnCount):
-        '''
-        change the orientation of all items of the legend
-        '''
-        def _addItemToLayout(legend, sample, label):
-            col = legend.layout.columnCount()
-            row = legend.layout.rowCount()
-            if row:
-                row -= 1
-            nCol = legend.columnCount * 2
-            # FIRST ROW FULL
-            if col == nCol:
-                for col in range(0, nCol, 2):
-                    # FIND RIGHT COLUMN
-                    if not legend.layout.itemAt(row, col):
-                        break
-                if col + 2 == nCol:
-                    # MAKE NEW ROW
-                    col = 0
-                    row += 1
-            legend.layout.addItem(sample, row, col)
-            legend.layout.addItem(label, row, col + 1)
-
-        legend.columnCount = columnCount
-        legend.rowCount = int(len(legend.items) / columnCount)
-        for i in range(legend.layout.count() - 1, -1, -1):
-            legend.layout.removeAt(i)  # clear layout
-        for sample, label in legend.items:
-            _addItemToLayout(legend, sample, label)
-        legend.updateSize()
-
     def _toggle_start_stop(self):
         # Phase 3a: single Start/Stop toggle — one button drives both actions.
         if self.worker.is_running():
@@ -499,9 +457,11 @@ class MainWindow(QtGui.QMainWindow):
         print(TAG, "{} (before START)".format(fdLimit.describe()))
         Log.i(TAG, "{} (before START)".format(fdLimit.describe()))
 
+        # a new run draws on its first tick, whatever the revisions say (B1)
+        self._plot_dirty = True
+
         # Instantiates process
-        self.worker = Worker(QCS_on = self._QCS_installed,
-                             port = self.ui.cBox_Port.currentText(),
+        self.worker = Worker(port = self.ui.cBox_Port.currentText(),
                              speed = self.ui.cBox_Speed.currentText(),
                              samples = Constants.argument_default_samples,
                              source = self._get_source(),
@@ -537,15 +497,12 @@ class MainWindow(QtGui.QMainWindow):
             # init dissipation reference array values
             self._reference_value_dissipation_array = [0, 0, 0, 0, 0]
 
-            self._labelref1 = "not set"
-            self._labelref2 = "not set"
             # progressbar variables
             self._completed = 0
             self._ser_control = 0
             # error variables
             self._ser_error1 = 0
             self._ser_error2 = 0
-            self._ser_err_usb = 0
             ##### other useful location #########
             #self.get_web_info()
             #####
@@ -564,7 +521,6 @@ class MainWindow(QtGui.QMainWindow):
                 # for single scan Gets frequency range
                 self._readFREQ = self.worker.get_frequency_range()
 
-                self._vector_reference_frequency = list(self._readFREQ)
                 self._overtones_number_all = len(self.worker.get_source_speeds(SourceType.serial))
                 
                 # VER 0.1.6 delete the quartz label in the drop down menu  
@@ -690,9 +646,6 @@ class MainWindow(QtGui.QMainWindow):
 #                       float(self.worker.get_source_speeds(SourceType.multiscan)[self._overtones_number_all-1])<11e+06):
 #                    label_quartz = "@10MHz_QCM"
 # =============================================================================
-
-                # TODO redefine the array here
-                self._arr = np.zeros((self._overtones_number_all, Constants.ring_buffer_samples))
 
 # =============================================================================
 #                 # legend
@@ -1022,6 +975,16 @@ class MainWindow(QtGui.QMainWindow):
 
     def Temperature_Control_OFF(self):
 
+        print ("Temperature Control OFF ")
+        # disable TEC over the persistent connection
+        var = 0
+        cmd = 'X' + str(int(var)) + '\n'
+        self._serial_write(cmd.encode())
+        self._tec_off_state()
+
+    def _tec_off_state(self):
+        """The GUI and config.txt side of TEC OFF, without the X0: OFF sends its
+        own, and the Standby reset ends with the X0 of its sequence."""
         # GUI: mark the toggle state off and restyle it (accent = will turn on)
         self._tec_on = False
         self._update_tec_toggle()
@@ -1033,12 +996,6 @@ class MainWindow(QtGui.QMainWindow):
         # controller holds, and a reset here used to put 25 on the indicator
         # while both still had 20: the next ON then looked like it was going
         # to the wrong temperature (bench, 2026-09-08).
-
-        print ("Temperature Control OFF ")
-        # disable TEC over the persistent connection
-        var = 0
-        cmd = 'X' + str(int(var)) + '\n'
-        self._serial_write(cmd.encode())
 
 # =============================================================================
 #         elif  ( self.worker.is_running() == True ):
@@ -1207,7 +1164,6 @@ class MainWindow(QtGui.QMainWindow):
             return
 
         # init the byte at port and read serlai string
-        byte_at_port = 0
         read_serial = ""
         firmware_version_current = ""
         
@@ -2084,7 +2040,7 @@ class MainWindow(QtGui.QMainWindow):
                 except Exception:
                     pass
         # per-plot axes + title (guarded: some refs are ViewBoxes or None)
-        for plot in (self._plt0, self._plt1, self._plt2, self._pltD, self._plt4):
+        for plot in (self._plt0, self._plt2, self._pltD, self._plt4):
             if plot is None:
                 continue
             for side in ("left", "bottom", "right", "top"):
@@ -2115,9 +2071,9 @@ class MainWindow(QtGui.QMainWindow):
             except Exception:
                 pass
         # VER 0.1.7 recolor the theme-dependent single curves: the amplitude
-        # sweep (Constants.plot_colors[0]) and temperature (plot_color_temperature)
-        # are white and vanish on the light theme's white plot background — give
-        # them the theme foreground curve color.
+        # sweep and the temperature used to be drawn white, and vanished on the
+        # light theme's white plot background — give them the theme foreground
+        # curve color.
         curve = pt.get("curve", pt["axis"])
         for line in (getattr(self, "_plt0_line", None),
                      getattr(self, "_plt4_line", None)):
@@ -3485,12 +3441,10 @@ class MainWindow(QtGui.QMainWindow):
         if  self._get_source() == SourceType.serial:
             vector1 = self.worker.get_d1_buffer()
             vector2 = self.worker.get_d2_buffer()
-            # VER 0.1.6 update temperature data plot using setData, round to 2 decimals
-            vectortemp = self.worker.get_d3_buffer().round(decimals = 1)
 
             # TODO changed the get error number of elemts
             # self._ser_error1,self._ser_error2, self._ser_control,self._ser_err_usb = self.worker.get_ser_error()
-            self._ser_error1, self._ser_error2, self._ser_control,self._ser_err_usb, self._overtone_number = self.worker.get_ser_error()
+            self._ser_error1, self._ser_error2, self._ser_control, _, self._overtone_number = self.worker.get_ser_error()
             
             # VER 0.1.4
             # get TEC status current value 
@@ -3539,9 +3493,6 @@ class MainWindow(QtGui.QMainWindow):
                        self._xaxisT.set_start_time(origin)
 
                if str(vector1[0])=='nan' and not self._ser_error1 and not self._ser_error2:
-                  label1 = 'processing...'
-                  label2 = 'processing...'
-                  label3 = 'processing...'
                   labelstatus = 'Processing'
                   self.ui.statusIndicator.setStyleSheet(self._status_dot("warn")) #ff8000
 
@@ -3549,67 +3500,36 @@ class MainWindow(QtGui.QMainWindow):
 
                elif (str(vector1[0])=='nan' and (self._ser_error1 or self._ser_error2)):
                       if self._ser_error1 and self._ser_error2:
-                        label1= ""
-                        label2= ""
-                        label3= ""
                         labelstatus = 'Warning'
                         labelbar = 'Warning: -3dB frequencies not found'
                         self.ui.statusIndicator.setStyleSheet(self._status_dot("err"))
 
                       elif self._ser_error1:
-                        label1= ""
-                        label2= ""
-                        label3= ""
                         labelstatus = 'Warning'
                         labelbar = 'Warning: lower -3dB frequency not found'
                         # self.ControlsWin.ui1.infostatus.setStyleSheet(self._status_dot("err"))
                       elif self._ser_error2:
-                        label1= ""
-                        label2= ""
-                        label3= ""
                         labelstatus = 'Warning'
                         labelbar = 'Warning: upper -3dB frequency not found'
                         self.ui.statusIndicator.setStyleSheet(self._status_dot("err"))
                else:
                   if not self._ser_error1 and not self._ser_error2:
-                      if not self._reference_flag:
-                          d1=float("{0:.2f}".format(vector1[0]))
-                          d2=float("{0:.4f}".format(vector2[0]*1e6))
-                          d3=float("{0:.2f}".format(vectortemp[0]))
-                      else:
-                          a1= vector1[0]-self._reference_value_frequency
-                          a2= vector2[0]-self._reference_value_dissipation
-                          d1=float("{0:.2f}".format(a1))
-                          d2=float("{0:.4f}".format(a2*1e6))
-                          d3=float("{0:.2f}".format(vectortemp[0]))
-                      label1= str(d1)+ " Hz"
-                      label2= str(d2)+ "e-06"
-                      label3= str(d3)+ " °C"
                       labelstatus = 'Monitoring'
                       labelbar = 'Monitoring!'
                       self.ui.statusIndicator.setStyleSheet(self._status_dot("ok"))
 
                   else:
                       if self._ser_error1 and self._ser_error2:
-                        label1= "-"
-                        label2= "-"
-                        label3= "-"
                         labelstatus = 'Warning'
                         labelbar = 'Warning: -3dB frequencies not found'
                         self.ui.statusIndicator.setStyleSheet(self._status_dot("err"))
 
                       elif self._ser_error1:
-                        label1= "-"
-                        label2= "-"
-                        label3= "-"
                         labelstatus = 'Warning'
                         labelbar = 'Warning: lower -3dB frequency not found'
                         self.ui.statusIndicator.setStyleSheet(self._status_dot("err"))
 
                       elif self._ser_error2:
-                        label1= "-"
-                        label2= "-"
-                        label3= "-"
                         labelstatus = 'Warning'
                         labelbar = 'Warning: upper -3dB frequency not found'
                         self.ui.statusIndicator.setStyleSheet(self._status_dot("err"))
@@ -3627,7 +3547,7 @@ class MainWindow(QtGui.QMainWindow):
             # use a try-except code block. If an error is encountered when opening the file, use the global value and continue.
             try: 
                 self._readFREQ = self.worker.get_frequency_range()
-            except Exception as e:
+            except Exception:
                 # print(f"An error occurred: {e}")
                 pass
 
@@ -3637,8 +3557,6 @@ class MainWindow(QtGui.QMainWindow):
         elif self._get_source() == SourceType.calibration:
             # flag for terminating calibration
             stop_flag = 0
-            # VER 0.1.6 DEBUG check the stop flag variable 
-            pre_stop_flag = stop_flag
             
             # VER 0.1.6 user cancellation (ported from openQCM Q-1 v3.0): if the
             # user pressed Stop mid-sweep, CalibrationProcess emitted the -1
@@ -3658,9 +3576,6 @@ class MainWindow(QtGui.QMainWindow):
             vector3 = self.worker.get_d3_buffer().round(decimals = 1)
             
             #print(vector1[0],vector2[0],vector3[0])
-            label1 = 'not available'
-            label2 = 'not available'
-            label3 = 'not available'
             labelstatus = 'Peak Detection Processing'
             labelbar = 'please wait...'
 
@@ -3685,9 +3600,6 @@ class MainWindow(QtGui.QMainWindow):
             # EXCEPTION: Calibration buffer empty
             #if vector1[0]== 0 and vector3[0]==1:
             if error1 == 1 and vector3[0] == 1:
-              label1 = 'not available'
-              label2 = 'not available'
-              label3 = 'not available'
               labelstatus = 'Calibration Warning'
               self.ui.statusIndicator.setStyleSheet(self._status_dot("err"))
               labelbar = 'empty buffer - reconnect the device and retry'
@@ -3696,9 +3608,6 @@ class MainWindow(QtGui.QMainWindow):
               
             # EXCEPTION: Calibration buffer empty and ValueError from the serial port
             elif error1 == 1 and vector2[0] == 1:
-              label1 = 'not available'
-              label2 = 'not available'
-              label3 = 'not available'
               labelstatus = 'Calibration Warning'
               self.ui.statusIndicator.setStyleSheet(self._status_dot("err"))
               labelbar = 'empty buffer / value error - reconnect the device and retry'
@@ -3708,9 +3617,6 @@ class MainWindow(QtGui.QMainWindow):
             # NOT EXCEPTION: Calibration buffer not empty
             elif error1 == 0:
               
-              label1 = 'not available'
-              label2 = 'not available'
-              label3 = 'not available'
               labelstatus = 'Peak Detection Processing'
               labelbar = 'please wait...'
               
@@ -3796,7 +3702,7 @@ class MainWindow(QtGui.QMainWindow):
             vector1 = self.worker.get_d1_buffer()
 
             # TODO update plot
-            self._ser_error1, self._ser_error2, self._ser_control, self._ser_err_usb, self._overtone_number = self.worker.get_ser_error()
+            self._ser_error1, self._ser_error2, self._ser_control, _, self._overtone_number = self.worker.get_ser_error()
         
 # =============================================================================
 #             # TODO DEBUG STOP SOFTWARE
@@ -3898,6 +3804,24 @@ class MainWindow(QtGui.QMainWindow):
                     self._set_status("ok", labelstatus)
                     self._set_message(labelbar)
                     
+
+        # Kept on every tick, where it always ran: it overwrites N-SCALE's
+        # "/ n" (OPTIMIZATION_PLAN, defects met on the way), and B1 is not the
+        # place to change that.
+        if not self._reference_flag:
+            self._plt2.setLabel('left', 'Resonance Frequency', units='Hz')
+
+        # B1: everything below draws from the worker's buffers and the view
+        # state, so it is skipped when neither moved since the last complete
+        # redraw. On the board (B0, 2026-10-23) 96.5 % of the ticks brought
+        # nothing new and still cost 16.3 ms each.
+        plot_key = (self.worker.get_data_revision(), self._plot_view_key())
+        if not self._plot_dirty and plot_key == self._plot_drawn_key:
+            self._reassert_yranges()
+            return
+        self._plot_dirty = False
+        self._plot_drawn_key = None     # set again only if the redraw completes
+        self._yrange_last = {}          # refilled by this redraw's _set_yrange_forced
 
         #### REFERENCE SET
         # ---------------------------------------------------------------------
@@ -4371,10 +4295,6 @@ class MainWindow(QtGui.QMainWindow):
                 # VER 0.1.6 update temperature data plot using setData, round to 1 decimal
                 y_temperature = self.worker.get_d3_buffer().round(decimals = 1)
                 
-                # VER 0.1.6 get min and max 
-                y_temperature_max = np.nanmax(y_temperature)
-                y_temperature_min = np.nanmin(y_temperature)
-                
                 # VER 0.1.6 do not set temperature y-axis
                 
 # =============================================================================
@@ -4435,9 +4355,7 @@ class MainWindow(QtGui.QMainWindow):
         else:
             
             
-            # self._plt2.setLabel('left', 'Resonance Frequency', units='Hz', color=Constants.plot_title_color, **{'font-size':'10pt'})
-            # VER 0.1.6 optimize plt
-            self._plt2.setLabel('left', 'Resonance Frequency', units='Hz')
+            # the 'Resonance Frequency' axis label is set before the B1 gate
             
             # VER 0.1.6 remove update views function 
 # =============================================================================
@@ -4905,7 +4823,53 @@ class MainWindow(QtGui.QMainWindow):
                # VER 0.1.6 TEC CURRENT update plot
                # -------------------------------------------------------------
                self._update_tec_current_view()
-               
+
+        # B1: the redraw completed; an exception above leaves None, so the
+        # next tick tries again, as every tick did before
+        self._plot_drawn_key = plot_key
+        self._yrange_view = {plot: list(plot.viewRange()[1])
+                             for plot in self._yrange_last}
+
+    def _reassert_yranges(self):
+        """On a tick B1 skips, undo a mouse zoom in Y the way the redraw would.
+
+        Before B1 every tick re-imposed the Y range (autorange, or the padded
+        forced range), so a zoom lasted at most one tick. This keeps that, at
+        almost no cost: only the plots the last redraw ranged, and only when
+        the user has actually moved them -- autorange switched off by the zoom,
+        or a forced range that is no longer the one imposed."""
+        for plot, (y_min, y_max) in self._yrange_last.items():
+            if Constants.plot_force_yrange:
+                if list(plot.viewRange()[1]) != self._yrange_view.get(plot):
+                    plot.setYRange(y_min, y_max)
+                    self._yrange_view[plot] = list(plot.viewRange()[1])
+            elif not plot.getViewBox().autoRangeEnabled()[1]:
+                plot.enableAutoRange(axis='y', enable=True)
+
+    def _plot_view_key(self):
+        """Everything besides the worker's buffers that changes what
+        _update_plot draws (B1). A change here redraws on the next tick, even
+        with no new data: SET/UNSET REF, N-SCALE, the overtone chips, the
+        single-mode overtone, the theme, the Tec Current window, the time axis
+        origin.
+
+        ⚠️ Returned as its repr, not as the tuple: a reference taken during the
+        warm-up is NaN, and NaN != NaN would make every tick look changed -- B1
+        would silently do nothing for the whole run, and the plots would still
+        be right, so nothing would show it."""
+        return repr((self._reference_flag,
+                self._reference_value_frequency,
+                self._reference_value_dissipation,
+                tuple(self._reference_value_frequency_array),
+                tuple(self._reference_value_dissipation_array),
+                tuple(self.scan_selector),
+                self._nscale,
+                self.ui.cBox_Speed.currentIndex(),
+                self._overtones_number_all,
+                self._theme,
+                id(self._tec_current_view),
+                self.start_time))
+
     # VER 0.1.4
     # update TEC status label 
     def _update_TEC_status(self, value): 
@@ -5072,16 +5036,13 @@ class MainWindow(QtGui.QMainWindow):
             Log.i(TAG, text)
             return
 
-        # RESET PROCEDURE: Enable pin Off, On, Off
+        # RESET PROCEDURE: Enable pin Off, On, Off -- common/tecReset, the very
+        # sequence (X0, 2 s, X1, 2 s, X0, 0.5 s) the acquisition process runs
+        # when it owns the port; here it goes out through _serial_write
         self._tec_reset_started()
-        self.Temperature_Control_OFF()
-        # VER 0.1.5 increased the waiting time for module reset 2 seconds
-        sleep(2.0)
-        self.Temperature_Control_ON()
-        sleep(2.0)
-        # leave the TEC not active
-        self.Temperature_Control_OFF()
-        sleep(0.5)
+        reset_sequence(SimpleNamespace(write=self._serial_write))
+        # the sequence leaves the TEC not active: GUI and config.txt follow
+        self._tec_off_state()
 
         # Standby: nobody samples the register, so ask for it now. This is what
         # makes a reset from Standby verifiable, and what releases the buttons.
@@ -5402,18 +5363,12 @@ class MainWindow(QtGui.QMainWindow):
 
     def _apply_grid(self, plot, on):
         plot.showGrid(x=on, y=on, alpha=0.3)
-        # the phase twin overlays the amplitude plot: keep the grids together
-        if plot is self._plt0 and getattr(self, "_plt1", None) is not None:
-            self._plt1.showGrid(x=on, y=on, alpha=0.3)
 
     def _toggle_all_grids(self, on):
         """View > Grid: same state on every plot panel."""
         menu = getattr(self, "_plot_menu", None)
         if menu is not None:
             menu.set_grid_all(bool(on))
-
-    def _set_grid(self, plot, on):
-        self._plot_menu.set_grid(plot, on)
 
     def _toggle_cursors_for(self, plot, on=None):
         info = self._plot_cursors[plot]
@@ -5485,6 +5440,7 @@ class MainWindow(QtGui.QMainWindow):
         info["text"].setText(text)
 
     def _set_yrange_forced(self, plot, y_min, y_max):
+        self._yrange_last[plot] = (y_min, y_max)
         if Constants.plot_force_yrange:
             plot.setYRange(y_min, y_max)
         else:
@@ -5626,28 +5582,15 @@ class MainWindow(QtGui.QMainWindow):
         '''
         return SourceType(self.ui.cBox_Source.currentIndex())
 
-    # LOAD FREQUENCENCIES FILE
-    @staticmethod
-    def load_frequencies_file():
-        data  = loadtxt(Constants.cvs_peakfrequencies_path)
-        peaks_mag = data[:,0]
-        #peaks_phase = data[:,1] #unused at the moment
-        return peaks_mag
-
-    # VER 0.1.6 method just clear plot without making a call to the line 
-    def clear_all_plot(self):   
-        support = self.worker.get_d1_buffer()
-        if support.any:
-            if str(support[0])!='nan':
-                self._plt2.clear()
-                self._pltD.clear()
-                self._plt4.clear()
-                self._plt0.clear()
+    # LOAD FREQUENCENCIES FILE (one implementation, common/runtimeFiles.py)
+    load_frequencies_file = staticmethod(runtimeFiles.load_frequencies_file)
 
 ###########################################################################
     # Cleans history plot
     ###########################################################################
     def clear(self):
+        # new line objects, or a wiped panel: the next tick redraws (B1)
+        self._plot_dirty = True
         support = self.worker.get_d1_buffer()
         if support.any:
             if str(support[0])!='nan':
@@ -5805,19 +5748,7 @@ class MainWindow(QtGui.QMainWindow):
                     # set flag reference true
                     self._reference_flag = True
 
-                    # get frequency and dissipation reference value
-                    d1=float("{0:.2f}".format(self._reference_value_frequency))
-                    d2=float("{0:.4f}".format(self._reference_value_dissipation*1e6))
-
-                    self._labelref1 = str(d1)+ "Hz"
-                    self._labelref2 = str(d2)+ "e-06"
-
                     print(TAG, "Reference set!     ", end='\r')
-                    # TODO minor changes: it calculates (in a unelegant way) the frequency y - range axis
-                    self._vector_reference_frequency[:] = [s - self._reference_value_frequency for s in self._readFREQ]
-                    # TODO minor changes: it calculates (in a unelegant way) the dissipation y - range axis
-                    xs = np.array(np.linspace(0, ((self._readFREQ[-1]-self._readFREQ[0])/self._readFREQ[0]), len(self._readFREQ)))
-                    self._vector_reference_dissipation = xs-self._reference_value_dissipation
 
                     # clear all
                     # self.clear()
@@ -5881,10 +5812,6 @@ class MainWindow(QtGui.QMainWindow):
         self._reference_value_dissipation = 0
         self._reference_value_frequency_array = [0, 0, 0, 0, 0]
         self._reference_value_dissipation_array = [0, 0, 0, 0, 0]
-
-        # the info window prints these next to "Ref. Frequency"/"Ref. Dissipation"
-        self._labelref1 = "not set"
-        self._labelref2 = "not set"
 
         # VER 0.1.6 do not set autorange here 
 # =============================================================================
@@ -5969,7 +5896,6 @@ class MainWindow(QtGui.QMainWindow):
         # no internet connection alert    
         else:
             labelweb2 = 'OFFLINE'
-            labelweb3 = 'Offline, unable to check'
             print (TAG,'Checking your internet connection {} '.format(labelweb2))
             # TODO set a pop up alert if noyt connected to internet 
             
@@ -6026,17 +5952,6 @@ class MainWindow(QtGui.QMainWindow):
         '''
         TODO 2m set infowin internet connection adn software update
         '''
-
-    ###########################################################################
-    # Opens webpage for download
-    ###########################################################################
-    def start_download(self):
-        import webbrowser
-        url_download = 'https://openqcm.com/shared/q-1/openQCM_Q-1_py_v{}.zip '.format(self._webinfo[0])
-        webbrowser.open(url_download)
-        
-    def dummy(self): 
-        print ("THIS IS DUMMY")
 
     # VER 0.1.6 open a second window for TEC current monitoring   
     # ------------------------------------------------------------------
